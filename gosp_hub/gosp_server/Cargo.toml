@@ -1,0 +1,16 @@
+[package]
+name = "gosp_server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Wir importieren unsere Core-Bibliothek über den Dateipfad
+gosp_core = { path = "../gosp_core" }
+
+# Workspace Dependencies (die wir im Haupt-Cargo.toml definiert haben)
+tokio = { workspace = true }
+serde = { workspace = true }
+bincode = { workspace = true }
+rand = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = "0.4"

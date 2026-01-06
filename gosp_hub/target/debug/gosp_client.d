@@ -1,0 +1,1 @@
+/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/gosp_client: /Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/gosp_client/src/main.rs /Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/gosp_core/src/lib.rs

@@ -1,0 +1,14 @@
+/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/deps/serde-93bc4a943419dab2.d: /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/build/serde-2beb76a2a4a45d11/out/private.rs
+
+/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/deps/libserde-93bc4a943419dab2.rlib: /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/build/serde-2beb76a2a4a45d11/out/private.rs
+
+/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/deps/libserde-93bc4a943419dab2.rmeta: /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/build/serde-2beb76a2a4a45d11/out/private.rs
+
+/Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs:
+/Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs:
+/Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs:
+/Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs:
+/Users/eliasschmolke/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs:
+/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/build/serde-2beb76a2a4a45d11/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/eliasschmolke/Hof/Code/Grey-Web/gosp_hub/target/debug/build/serde-2beb76a2a4a45d11/out

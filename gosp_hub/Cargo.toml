@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "gosp_core",
+    "gosp_server",
+    "gosp_client"
+]
+
+[workspace.dependencies]
+# Wir definieren hier Versionen zentral, damit alle Module die gleichen nutzen
+tokio = { version = "1.36", features = ["full"] } # Async Runtime
+serde = { version = "1.0", features = ["derive"] } # Serialisierung
+bincode = "1.3" # Binäres Format (High Performance)
+ed25519-dalek = "2.1" # Krypto (Signaturen)
+rand = "0.8" # Zufallszahlen
