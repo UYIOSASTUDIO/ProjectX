@@ -7,8 +7,8 @@ edition = "2021"
 gosp_core = { path = "../gosp_core" }
 tokio = { workspace = true }
 bincode = { workspace = true }
-ed25519-dalek = { workspace = true } # Für die Keys
-rand = { workspace = true }# Für Zufallszahlen
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
 aes-gcm = "0.10"
 pbkdf2 = "0.12"
 hmac = "0.12"

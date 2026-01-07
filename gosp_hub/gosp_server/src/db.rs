@@ -160,7 +160,6 @@ impl FileSystemDB {
             println!("♻️ Deduplizierung: Blob existiert schon, spare Speicherplatz.");
         }
 
-        // 3. Datenbank Eintrag
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO nodes (parent_id, name, type, owner, physical_hash, size)

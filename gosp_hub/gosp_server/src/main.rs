@@ -36,7 +36,6 @@ async fn handle_client(
     db: Arc<FileSystemDB>
 ) -> Result<(), Box<dyn std::error::Error>> {
 
-    // --- AUTH PHASE (Bleibt gleich) ---
     let mut nonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut nonce);
 

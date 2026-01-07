@@ -89,7 +89,6 @@ impl IdentityManager {
         io::stdin().read_line(&mut password)?;
         let password = password.trim();
 
-        // Key wiederherstellen
         let mut derived_key = [0u8; 32];
         pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &id_file.salt, 600_000, &mut derived_key);
 

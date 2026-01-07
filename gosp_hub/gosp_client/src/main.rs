@@ -11,7 +11,6 @@ use std::path::Path;
 use std::process::Command;
 use std::fs;
 
-// Styling
 use crossterm::{
     execute,
     style::{Color, Print, ResetColor, SetForegroundColor, SetAttribute, Attribute},
