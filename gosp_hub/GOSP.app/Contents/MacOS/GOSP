@@ -1,3 +1,4 @@
 #!/bin/bash
 DIR=$(cd "$(dirname "$0")"; pwd)
-open -a Terminal "$DIR/gosp_client"
+# Wir nutzen osascript um dem Terminal zu sagen: "Mach sauber, DANN starte GOSP"
+osascript -e "tell application \"Terminal\" to do script \"clear && '$DIR/gosp_client' && exit\""

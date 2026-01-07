@@ -6,10 +6,15 @@ edition = "2021"
 [dependencies]
 gosp_core = { path = "../gosp_core" }
 tokio = { workspace = true }
-serde = { workspace = true }
 bincode = { workspace = true }
 ed25519-dalek = { workspace = true } # Für die Keys
 rand = { workspace = true }# Für Zufallszahlen
+aes-gcm = "0.10"
+pbkdf2 = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+hex = "0.4"
 
 ratatui = "0.26"
 crossterm = "0.27"
