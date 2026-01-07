@@ -1,6 +1,5 @@
+// gosp_core/src/lib.rs
 use serde::{Deserialize, Serialize};
-
-// --- Container Struktur ---
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Packet {
@@ -16,47 +15,25 @@ pub struct Header {
     pub signature: Vec<u8>,
 }
 
-// --- Payload Definitionen ---
-
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Payload {
-    // 1. Handshake & Auth
-    AuthChallenge {
-        nonce: [u8; 32]
-    },
-    AuthResponse {
-        public_key: [u8; 32],
-        signed_nonce: Vec<u8>
-    },
+    // --- 1. SCHRITT: KEY EXCHANGE (Neu!) ---
+    ClientHello { public_key: [u8; 32] },
+    ServerHello { public_key: [u8; 32] },
 
-    // 2. Befehle
-    CommandRequest {
-        cmd: String,
-        args: Vec<String>
-    },
+    // --- 2. SCHRITT: AUTH (Bestehend) ---
+    // (Aber jetzt läuft das schon verschlüsselt!)
+    AuthChallenge { nonce: [u8; 32] },
+    AuthResponse { public_key: [u8; 32], signed_nonce: Vec<u8> },
 
-    // 3. Datenstrom (Antworten vom Server)
-    StreamChunk {
-        request_id: u64,
-        data: Vec<u8>,
-        is_last: bool
-    },
+    // --- 3. DATEN ---
+    CommandRequest { cmd: String, args: Vec<String> },
 
-    // 4. --- NEU: Datei Upload ---
-    FileHeader {
-        filename: String,
-        total_size: u64,
-    },
-    FileChunk {
-        offset: u64, // Falls wir später resume supporten wollen
-        data: Vec<u8>,
-    },
+    StreamChunk { request_id: u64, data: Vec<u8>, is_last: bool },
 
-    // 5. Status
-    Error {
-        code: u16,
-        message: String
-    },
+    FileHeader { filename: String, total_size: u64 },
+    FileChunk { offset: u64, data: Vec<u8> },
 
-    Ok, 
+    Error { code: u16, message: String },
+    Ok,
 }
