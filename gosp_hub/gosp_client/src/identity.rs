@@ -9,73 +9,121 @@ use pbkdf2::pbkdf2;
 use hmac::Hmac;
 use sha2::Sha256;
 use std::fs;
-use std::path::Path;
 use std::io::{self, Write};
+// NEUE IMPORTS FÜR MULTITHREADING
+use std::thread;
+use std::sync::mpsc;
+use std::time::Duration;
 
-// So speichern wir die Datei auf dem USB-Stick
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)] // Clone hinzugefügt für Thread-Transfer
 struct EncryptedIdentity {
-    salt: Vec<u8>,   // Zufallsdaten gegen Rainbow-Tables
-    nonce: Vec<u8>,  // Einmal-Nummer für AES
-    ciphertext: Vec<u8>, // Der verschlüsselte Key
+    salt: Vec<u8>,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
 }
 
 pub struct IdentityManager;
 
 impl IdentityManager {
-    // Erstellt neue Identität und speichert sie verschlüsselt
+    // Helper für die Animation (damit wir den Code nicht doppelt schreiben)
+    fn animate_while_working<T, F>(work: F, loading_text: &str) -> Result<T, Box<dyn std::error::Error>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static
+    {
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Arbeiter-Thread starten
+        thread::spawn(move || {
+            let result = work();
+            // Ergebnis an den Hauptthread senden
+            let _ = tx.send(result);
+        });
+
+        // 2. Animations-Loop im Hauptthread
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let mut i = 0;
+
+        loop {
+            // Prüfen, ob der Arbeiter fertig ist (ohne zu blockieren)
+            match rx.try_recv() {
+                Ok(result) => {
+                    // Fertig! Zeile sauber machen und Ergebnis zurückgeben
+                    print!("\r{}... FERTIG   \n", loading_text);
+                    io::stdout().flush()?;
+                    return result.map_err(|e| e.into());
+                },
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Noch nicht fertig -> Frame zeichnen und kurz warten
+                    print!("\r{} {}...", frames[i % frames.len()], loading_text);
+                    io::stdout().flush()?;
+                    thread::sleep(Duration::from_millis(80));
+                    i += 1;
+                },
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("Hintergrund-Thread abgestürzt".into());
+                }
+            }
+        }
+    }
+
     pub fn create_new(path: &str) -> Result<SigningKey, Box<dyn std::error::Error>> {
         println!("\n--- NEUE IDENTITÄT ERSTELLEN ---");
         println!("ACHTUNG: Deine Identität ist dein einziger Zugang.");
-        println!("Verlierst du die Datei oder das Passwort, sind deine Daten WEG.");
 
-        // 1. Passwort abfragen
         print!("Wähle ein starkes Passwort: ");
         io::stdout().flush()?;
         let mut password = String::new();
         io::stdin().read_line(&mut password)?;
-        let password = password.trim();
+        let password = password.trim().to_string();
 
         if password.len() < 8 {
             return Err("Passwort zu kurz! Mindestens 8 Zeichen.".into());
         }
 
-        // 2. Keypair generieren (Der "Secret Service Proof" Teil)
-        let mut csprng = OsRng;
-        let mut key_bytes = [0u8; 32];
-        csprng.fill_bytes(&mut key_bytes);
-        let signing_key = SigningKey::from_bytes(&key_bytes);
+        let path_owned = path.to_string();
 
-        // 3. Verschlüsselung vorbereiten (PBKDF2 + AES-GCM)
-        let mut salt = [0u8; 16];
-        csprng.fill_bytes(&mut salt);
+        // Startet Animation + Arbeit
+        let signing_key = Self::animate_while_working(move || {
+            let mut csprng = OsRng;
+            // 1. Echten Key erstellen
+            let mut key_bytes = [0u8; 32];
+            csprng.fill_bytes(&mut key_bytes);
+            let signing_key = SigningKey::from_bytes(&key_bytes);
 
-        // Aus Passwort und Salt einen 32-Byte Key ableiten (dauert kurz, das ist gut!)
-        let mut derived_key = [0u8; 32];
-        pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, 600_000, &mut derived_key);
+            // 2. Salt generieren
+            let mut salt = [0u8; 16];
+            csprng.fill_bytes(&mut salt);
 
-        let cipher = Aes256Gcm::new(&derived_key.into());
-        let nonce = Aes256Gcm::generate_nonce(&mut AeadOsRng); // 96-bits; unique per message
+            // 3. Key ableiten (Rechenintensiv!)
+            let mut derived_key = [0u8; 32];
+            pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, 200_000, &mut derived_key);
 
-        // Den Private Key verschlüsseln
-        let ciphertext = cipher.encrypt(&nonce, key_bytes.as_ref())
-            .map_err(|_| "Verschlüsselung fehlgeschlagen")?;
+            // 4. Verschlüsseln
+            let cipher = Aes256Gcm::new(&derived_key.into());
+            let nonce = Aes256Gcm::generate_nonce(&mut AeadOsRng);
 
-        // 4. Datei schreiben
-        let id_file = EncryptedIdentity {
-            salt: salt.to_vec(),
-            nonce: nonce.to_vec(),
-            ciphertext,
-        };
+            let ciphertext = cipher.encrypt(&nonce, key_bytes.as_ref())
+                .map_err(|_| "Verschlüsselung fehlgeschlagen".to_string())?;
 
-        let encoded = bincode::serialize(&id_file)?;
-        fs::write(path, encoded)?;
+            // 5. Speichern
+            let id_file = EncryptedIdentity {
+                salt: salt.to_vec(),
+                nonce: nonce.to_vec(),
+                ciphertext,
+            };
+
+            let encoded = bincode::serialize(&id_file).map_err(|e| e.to_string())?;
+            fs::write(&path_owned, encoded).map_err(|e| e.to_string())?;
+
+            // WICHTIG: Wir geben den Key direkt zurück, damit wir nicht neu laden müssen!
+            Ok(signing_key)
+        }, "Generiere kryptografischen Schlüssel")?;
 
         println!("Identität gesichert in '{}'.", path);
         Ok(signing_key)
     }
 
-    // Lädt und entschlüsselt Identität
     pub fn load(path: &str) -> Result<SigningKey, Box<dyn std::error::Error>> {
         println!("\n--- LOGIN ---");
         println!("Identitäts-Datei gefunden: {}", path);
@@ -87,22 +135,30 @@ impl IdentityManager {
         io::stdout().flush()?;
         let mut password = String::new();
         io::stdin().read_line(&mut password)?;
-        let password = password.trim();
+        let password = password.trim().to_string(); // In String umwandeln für Move in Thread
 
-        let mut derived_key = [0u8; 32];
-        pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &id_file.salt, 600_000, &mut derived_key);
+        // HIER STARTET DIE MAGIE
+        // Wir bewegen alle notwendigen Daten in den Thread
+        let salt = id_file.salt.clone();
+        let nonce_vec = id_file.nonce.clone();
+        let ciphertext = id_file.ciphertext.clone();
 
-        let cipher = Aes256Gcm::new(&derived_key.into());
-        let nonce = aes_gcm::Nonce::from_slice(&id_file.nonce);
+        Self::animate_while_working(move || {
+            let mut derived_key = [0u8; 32];
 
-        // Entschlüsseln
-        let plaintext = cipher.decrypt(nonce, id_file.ciphertext.as_ref())
-            .map_err(|_| "Falsches Passwort oder Datei beschädigt!")?;
+            // Die BLOCKIERENDE Operation (dauert 3-5s):
+            pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, 200_000, &mut derived_key);
 
-        // Key Objekt bauen
-        let key_bytes: [u8; 32] = plaintext.try_into().map_err(|_| "Key Format Fehler")?;
-        let signing_key = SigningKey::from_bytes(&key_bytes);
+            let cipher = Aes256Gcm::new(&derived_key.into());
+            let nonce = aes_gcm::Nonce::from_slice(&nonce_vec);
 
-        Ok(signing_key)
+            let plaintext = cipher.decrypt(nonce, ciphertext.as_ref())
+                .map_err(|_| "Falsches Passwort oder Datei beschädigt!".to_string())?;
+
+            let key_bytes: [u8; 32] = plaintext.try_into().map_err(|_| "Key Format Fehler".to_string())?;
+            let signing_key = SigningKey::from_bytes(&key_bytes);
+
+            Ok(signing_key)
+        }, "Entschlüssele Identität")
     }
 }

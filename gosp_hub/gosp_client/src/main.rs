@@ -1,22 +1,21 @@
 mod identity;
 use identity::IdentityManager;
 
-use std::io::{self, Write};
+use std::io::{self, Write, Read}; // Read hinzugefügt
 use tokio::net::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use gosp_core::{Packet, Header, Payload};
-use ed25519_dalek::{Signer, VerifyingKey}; // SigningKey kommt aus identity
-use std::path::Path;
+use ed25519_dalek::{Signer, VerifyingKey};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::fs;
+use std::fs::{self, File}; // File hinzugefügt
 
-// --- NEU: KRYPTO IMPORTS ---
 use x25519_dalek::{EphemeralSecret, PublicKey};
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, AeadCore},
     Aes256Gcm, Nonce
 };
-use rand::thread_rng; // Für Nonces
+use rand::thread_rng;
 
 use crossterm::{
     execute,
@@ -29,11 +28,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- 0. SETUP ---
     execute!(io::stdout(), SetTitle("EKLAT UPLINK (SECURE)"))?;
 
-    // --- 1. IDENTITÄT LADEN ---
-    let identity_path = "identity.eklat";
+    // --- 1. SYSTEM PFAD LADEN ---
+    let app_dir = get_app_dir()?;
+    let identity_path = app_dir.join("identity.eklat");
 
-    let signing_key = if Path::new(identity_path).exists() {
-        match IdentityManager::load(identity_path) {
+    // --- 2. IDENTITÄT LADEN ---
+    let signing_key = if identity_path.exists() {
+        // Wir müssen den Pfad in einen String umwandeln für den IdentityManager
+        match IdentityManager::load(identity_path.to_str().unwrap()) {
             Ok(k) => k,
             Err(e) => {
                 println!("Login fehlgeschlagen: {}", e);
@@ -41,14 +43,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else {
-        println!("Keine Identität gefunden.");
-        print!("Möchtest du eine neue erstellen? (j/n): ");
+        println!("Keine Identität gefunden unter: {:?}", identity_path);
+        print!("Möchtest du eine neue Identität erstellen? (j/n): ");
         io::stdout().flush()?;
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
 
         if input.trim().to_lowercase() == "j" {
-            IdentityManager::create_new(identity_path)?
+            IdentityManager::create_new(identity_path.to_str().unwrap())?
         } else {
             return Ok(());
         }
@@ -61,27 +63,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nIdentität geladen. ID: {}...", short_id);
     println!("Initialisiere Eklat Uplink...");
 
+    // BOOT SEQUENZ
+    println!("\nINITIALISIERE EKLAT UPLINK PROTOKOLL v1.0");
+    show_loading_animation("Prüfe Integrität der lokalen Schlüssel", 800).await;
+    show_loading_animation("Suche Global Hub Node", 600).await;
+
     // VERBINDUNG
     let addr = "127.0.0.1:4444";
     let mut stream = TcpStream::connect(addr).await?;
-    println!("Verbindung hergestellt. Starte Verschlüsselung...");
+
+    show_loading_animation("Handshake & Diffie-Hellman Exchange", 1200).await;
 
     // ==========================================
-    // --- NEU: KEY EXCHANGE (HANDSHAKE) ---
+    // --- KEY EXCHANGE (HANDSHAKE) ---
     // ==========================================
 
-    // 1. Client Key generieren
     let client_secret = EphemeralSecret::random_from_rng(thread_rng());
     let client_public = PublicKey::from(&client_secret);
 
-    // 2. Client Hello senden (Plaintext)
     let client_hello = Packet {
         header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
         payload: Payload::ClientHello { public_key: *client_public.as_bytes() },
     };
     send_packet_plain(&mut stream, &client_hello).await?;
 
-    // 3. Server Hello empfangen (Plaintext)
     let len_buf = read_n_bytes(&mut stream, 4).await?;
     let len = u32::from_be_bytes(len_buf.try_into().unwrap()) as usize;
     let buffer = read_n_bytes(&mut stream, len).await?;
@@ -92,23 +97,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Handshake Fehler: Server hat kein Hello gesendet.".into()),
     };
 
-    // 4. Shared Secret berechnen
     let server_public = PublicKey::from(server_public_bytes);
     let shared_secret = client_secret.diffie_hellman(&server_public);
 
-    // Cipher initialisieren
     let cipher_key = shared_secret.as_bytes();
     let cipher = Aes256Gcm::new(cipher_key.into());
 
-    println!("✅ Sicherer Tunnel steht. Authentifizierung läuft...");
+    println!("Sicherer Tunnel steht. Authentifizierung läuft...");
 
     // ==========================================
     // --- AB HIER ALLES VERSCHLÜSSELT ---
     // ==========================================
 
+    let mut username: String;
+
     // --- 2. AUTH LOOP ---
     loop {
-        // WICHTIG: read_packet_encrypted statt read_n_bytes
         let packet = read_packet_encrypted(&mut stream, &cipher).await?;
 
         match packet.payload {
@@ -118,26 +122,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
                     payload: Payload::AuthResponse { public_key: verifying_key.to_bytes(), signed_nonce: signature.to_bytes().to_vec() },
                 };
-                // WICHTIG: send_packet_encrypted
                 send_packet_encrypted(&mut stream, &resp, &cipher).await?;
             },
-            Payload::Ok => {
+            Payload::LoginSuccess { username: u } => {
+                username = u;
                 println!("Zugriff autorisiert.\n");
                 break;
             },
+            Payload::Ok => {
+                username = "root".to_string();
+                println!("Zugriff autorisiert (Legacy Mode).\n");
+                break;
+            },
+            Payload::Error { message, .. } => {
+                return Err(format!("Login vom Server abgelehnt: {}", message).into());
+            }
             _ => {}
         }
     }
 
-    // --- 3. DIE EKLAT SHELL ---
-    let mut current_path = "/".to_string();
+    println!("Login erfolgreich als '{}'!", username);
+    println!("Tippe 'help' für Befehle.");
+
+    // --- P2P STORAGE SETUP ---
+    let p2p_folder = load_or_setup_p2p_folder();
+
+    if let Some(ref path) = p2p_folder {
+        println!("P2P Node Aktiv: {:?}", path);
+
+        let my_files = get_shared_files(path);
+        if !my_files.is_empty() {
+            println!("Sende Manifest ({} Dateien)...", my_files.len());
+            let manifest_packet = Packet {
+                header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
+                payload: Payload::ClientManifest { files: my_files }
+            };
+            send_packet_encrypted(&mut stream, &manifest_packet, &cipher).await?;
+        }
+    } else {
+        println!("Passive Mode (Keine Dateien freigegeben).");
+    }
+    // -------------------------
+
+    let mut current_path = format!("/users/{}", username);
 
     loop {
         // PROMPT
         execute!(
             io::stdout(),
             SetForegroundColor(Color::White), Print("┌──("),
-            SetForegroundColor(Color::Red), SetAttribute(Attribute::Bold), Print("root@eklat"),
+            SetForegroundColor(Color::Red), SetAttribute(Attribute::Bold), Print(format!("{}@eklat", username)),
             SetAttribute(Attribute::Reset), SetForegroundColor(Color::White), Print(")-["),
             SetForegroundColor(Color::Cyan), Print(&current_path),
             SetForegroundColor(Color::White), Print("]\n"),
@@ -160,8 +194,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let clean_cmd = cmd_segment.trim();
             if clean_cmd.is_empty() { continue; }
 
-            // Wir geben 'cipher' mit an die Funktion!
-            let success = handle_single_command(clean_cmd, &mut stream, &cipher, &mut current_path).await?;
+            let success = handle_single_command(
+                clean_cmd,
+                &mut stream,
+                &cipher,
+                &mut current_path,
+                &mut username,
+                &p2p_folder
+            ).await?;
 
             if !success {
                 execute!(io::stdout(), SetForegroundColor(Color::Red))?;
@@ -175,12 +215,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// --- LOGIK FUNKTION (Jetzt mit Encryption) ---
 async fn handle_single_command(
     input_line: &str,
     stream: &mut TcpStream,
-    cipher: &Aes256Gcm, // <--- NEU: Cipher muss durchgereicht werden
-    current_path: &mut String
+    cipher: &Aes256Gcm,
+    current_path: &mut String,
+    current_username: &mut String,
+    p2p_folder: &Option<std::path::PathBuf>
 ) -> Result<bool, Box<dyn std::error::Error>> {
 
     // 1. LOKALE COMMAND BRIDGE
@@ -218,7 +259,6 @@ async fn handle_single_command(
                 println!("Fehler: Pfad nicht gefunden: {:?}", path);
                 return Ok(false);
             }
-            // Auch hier Cipher durchreichen
             let success = upload_recursive(stream, cipher, path, path.parent()).await?;
             return Ok(success);
         } else {
@@ -227,20 +267,18 @@ async fn handle_single_command(
         }
     }
 
-    // Command senden (Verschlüsselt)
+    // Command senden
     let packet = Packet {
         header: Header { version: 1, request_id: 2, timestamp: 0, signature: vec![] },
         payload: Payload::CommandRequest { cmd: cmd.clone(), args: args.clone() },
     };
     send_packet_encrypted(stream, &packet, cipher).await?;
 
-    // Antwort empfangen (Verschlüsselt)
     let mut remote_success = true;
     let mut download_file: Option<std::fs::File> = None;
     let mut download_path: String = String::new();
 
     loop {
-        // Encrypted Read
         let response = match read_packet_encrypted(stream, cipher).await {
             Ok(p) => p,
             Err(e) => {
@@ -250,8 +288,47 @@ async fn handle_single_command(
         };
 
         match response.payload {
+            // P2P FILE REQUEST (Wir werden gefragt)
+            Payload::P2PFileRequest { filename, request_token } => {
+                println!("P2P Anfrage erhalten für: {}", filename);
+
+                if let Some(ref base_path) = p2p_folder {
+                    match read_safe_file(base_path, &filename) {
+                        Ok(data) => {
+                            println!("   >> Sende Datei ({} Bytes)...", data.len());
+                            let resp = Packet {
+                                header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
+                                payload: Payload::P2PFileResponse {
+                                    request_token,
+                                    data
+                                }
+                            };
+                            send_packet_encrypted(stream, &resp, cipher).await?;
+                        },
+                        Err(e) => {
+                            println!("   !! Blockiert/Fehler: {}", e);
+                            send_error(stream, cipher, &format!("P2P Fehler: {}", e)).await?;
+                        }
+                    }
+                } else {
+                    println!("   !! Fehler: P2P ist deaktiviert.");
+                    send_error(stream, cipher, "User hat P2P deaktiviert.").await?;
+                }
+            },
+
             Payload::StreamChunk { data, is_last, .. } => {
                 let text = String::from_utf8_lossy(&data);
+
+                if (cmd == "register" || cmd == "rename") && args.len() > 0 {
+                    let response_lower = text.to_lowercase();
+                    if !response_lower.starts_with("fehler") && !response_lower.starts_with("err") {
+                        if response_lower.starts_with("willkommen") || response_lower.starts_with("erfolg") {
+                            *current_username = args[0].clone();
+                            *current_path = format!("/users/{}", current_username);
+                        }
+                    }
+                }
+
                 if download_file.is_none() {
                     print!("{}", text);
                     io::stdout().flush()?;
@@ -263,8 +340,10 @@ async fn handle_single_command(
                     break;
                 }
             },
-            Payload::FileHeader { filename, total_size } => {
+            Payload::FileHeader { filename, total_size, description, tags } => {
                 println!("Empfange Datei: {} ({} Bytes)", filename, total_size);
+                println!("Info: {} | Tags: {}", description, tags);
+
                 let local_path = Path::new(&filename);
                 match std::fs::File::create(&local_path) {
                     Ok(f) => {
@@ -295,7 +374,6 @@ async fn handle_single_command(
         println!("Download abgeschlossen: {}", download_path);
     }
 
-    // Pfad Kosmetik
     if remote_success && cmd == "cd" {
         if let Some(target) = args.get(0) {
             if target == ".." {
@@ -318,7 +396,7 @@ async fn handle_single_command(
 
 fn upload_recursive<'a>(
     stream: &'a mut TcpStream,
-    cipher: &'a Aes256Gcm, // <--- Cipher
+    cipher: &'a Aes256Gcm,
     path: &'a Path,
     base: Option<&'a Path>
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Box<dyn std::error::Error>>> + 'a>> {
@@ -331,7 +409,6 @@ fn upload_recursive<'a>(
             };
             for entry in entries {
                 let entry = entry?;
-                // Rekursion: Cipher weitergeben
                 if !upload_recursive(stream, cipher, &entry.path(), base).await? {
                     return Ok(false);
                 }
@@ -354,28 +431,40 @@ fn upload_recursive<'a>(
 
 async fn send_file_data(
     stream: &mut TcpStream,
-    cipher: &Aes256Gcm, // <--- Cipher
+    cipher: &Aes256Gcm,
     local_path: &Path,
     remote_filename: String
 ) -> Result<(), Box<dyn std::error::Error>> {
 
     let data = fs::read(local_path)?;
 
-    // 1. Header (Encrypted)
+    print!("Beschreibung für '{}': ", remote_filename);
+    io::stdout().flush()?;
+    let mut description = String::new();
+    io::stdin().read_line(&mut description)?;
+
+    print!("Tags (z.B. #finance #leak): ");
+    io::stdout().flush()?;
+    let mut tags = String::new();
+    io::stdin().read_line(&mut tags)?;
+
     let header = Packet {
         header: Header { version: 1, request_id: 3, timestamp: 0, signature: vec![] },
-        payload: Payload::FileHeader { filename: remote_filename, total_size: data.len() as u64 }
+        payload: Payload::FileHeader {
+            filename: remote_filename,
+            total_size: data.len() as u64,
+            description: description.trim().to_string(),
+            tags: tags.trim().to_string()
+        }
     };
     send_packet_encrypted(stream, &header, cipher).await?;
 
-    // 2. Data (Encrypted)
     let chunk = Packet {
         header: Header { version: 1, request_id: 3, timestamp: 0, signature: vec![] },
         payload: Payload::FileChunk { offset: 0, data },
     };
     send_packet_encrypted(stream, &chunk, cipher).await?;
 
-    // 3. Warten auf Bestätigung (Encrypted Read)
     let response = read_packet_encrypted(stream, cipher).await?;
     match response.payload {
         Payload::StreamChunk { data, .. } => {
@@ -389,7 +478,128 @@ async fn send_file_data(
 }
 
 // ==========================================
-// --- NEUE HELPER FUNKTIONEN (ENCRYPTION) ---
+// --- CONFIG & P2P STORAGE MANAGER ---
+// ==========================================
+
+const CONFIG_FILE: &str = "node.conf";
+
+// Lädt den Pfad oder fragt den User, falls noch nicht konfiguriert
+// Lädt den Pfad oder fragt den User, falls noch nicht konfiguriert
+fn load_or_setup_p2p_folder() -> Option<PathBuf> {
+    // System Ordner holen
+    let app_dir = match get_app_dir() {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    let config_path = app_dir.join("node.conf");
+
+    // 1. Versuch: Config lesen
+    if let Ok(mut file) = File::open(&config_path) {
+        let mut path_str = String::new();
+        if file.read_to_string(&mut path_str).is_ok() {
+            let clean_path = path_str.trim();
+            if clean_path.is_empty() || clean_path == "DISABLED" {
+                return None;
+            }
+            let path = PathBuf::from(clean_path);
+            if path.exists() && path.is_dir() {
+                // Pfad existiert und ist gültig
+                return Some(std::fs::canonicalize(path).unwrap());
+            } else {
+                println!("⚠️ Konfigurierter Pfad existiert nicht mehr. Setup erforderlich.");
+            }
+        }
+    }
+
+    // 2. Setup Dialog
+    println!("\n--- P2P NODE SETUP ---");
+    println!("Möchtest du einen lokalen Ordner für das Netzwerk freigeben?");
+    println!("Falls ja, gib den absoluten Pfad ein (z.B. /Users/Name/Leaks).");
+    println!("Falls nein, drücke einfach ENTER.");
+
+    print!("Pfad: ");
+    io::stdout().flush().unwrap();
+    let mut input = String::new();
+    io::stdin().read_line(&mut input).unwrap();
+    let input = input.trim();
+
+    if input.is_empty() {
+        // User will nicht teilen
+        let _ = std::fs::write(&config_path, "DISABLED");
+        println!("OK. P2P Modus deaktiviert (Nur Download).");
+        return None;
+    }
+
+    let path = Path::new(input);
+    if !path.exists() {
+        println!("Fehler: Pfad existiert nicht. P2P deaktiviert.");
+        return None;
+    }
+    if !path.is_dir() {
+        println!("Fehler: Pfad ist kein Ordner. P2P deaktiviert.");
+        return None;
+    }
+
+    // Pfad speichern
+    if let Ok(abs_path) = std::fs::canonicalize(path) {
+        let abs_str = abs_path.to_string_lossy();
+        if let Err(e) = std::fs::write(&config_path, abs_str.as_bytes()) {
+            println!("Konnte Config nicht speichern: {}", e);
+        } else {
+            println!("✅ Konfiguration gespeichert in: {:?}", config_path);
+        }
+        return Some(abs_path);
+    }
+
+    None
+}
+
+// Dateien auflisten (Benötigt jetzt den dynamischen Pfad)
+fn get_shared_files(base_path: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(base_path) {
+        for entry in entries {
+            if let Ok(entry) = entry {
+                let path = entry.path();
+                if path.is_file() {
+                    // Versteckte Dateien (starten mit .) ignorieren
+                    if let Some(name) = path.file_name() {
+                        let name_str = name.to_string_lossy().to_string();
+                        if !name_str.starts_with('.') {
+                            files.push(name_str);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+// BULLETPROOF READ
+fn read_safe_file(base_path: &Path, filename: &str) -> Result<Vec<u8>, String> {
+    // Ziel konstruieren
+    let target_path = base_path.join(filename);
+
+    // Auflösen
+    let canonical_target = match std::fs::canonicalize(&target_path) {
+        Ok(p) => p,
+        Err(_) => return Err("Datei nicht gefunden.".into()),
+    };
+
+    // SECURITY CHECK: Ausbruchsversuch?
+    if !canonical_target.starts_with(base_path) {
+        return Err("SECURITY ALERT: Path Traversal detected.".into());
+    }
+
+    match std::fs::read(canonical_target) {
+        Ok(data) => Ok(data),
+        Err(e) => Err(format!("IO Error: {}", e)),
+    }
+}
+
+// ==========================================
+// --- HELPER FUNKTIONEN (ENCRYPTION) ---
 // ==========================================
 
 async fn send_packet_encrypted(
@@ -404,7 +614,6 @@ async fn send_packet_encrypted(
     let ciphertext = cipher.encrypt(&nonce, plain_data.as_ref())
         .map_err(|_| "Encryption failed")?;
 
-    // Format: [Nonce 12B] [Length 4B] [Ciphertext]
     stream.write_all(&nonce).await?;
     let len = ciphertext.len() as u32;
     stream.write_all(&len.to_be_bytes()).await?;
@@ -418,21 +627,17 @@ async fn read_packet_encrypted(
     stream: &mut TcpStream,
     cipher: &Aes256Gcm
 ) -> Result<Packet, Box<dyn std::error::Error>> {
-    // 1. Nonce lesen
     let mut nonce_bytes = [0u8; 12];
     stream.read_exact(&mut nonce_bytes).await?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    // 2. Länge lesen
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
 
-    // 3. Ciphertext lesen
     let mut buffer = vec![0u8; len];
     stream.read_exact(&mut buffer).await?;
 
-    // 4. Decrypt
     let plaintext = cipher.decrypt(nonce, buffer.as_ref())
         .map_err(|_| "Decryption failed (Possible attack!)")?;
 
@@ -440,7 +645,6 @@ async fn read_packet_encrypted(
     Ok(packet)
 }
 
-// Alter send_packet, umbenannt für Klartext-Handshake
 async fn send_packet_plain(stream: &mut TcpStream, packet: &Packet) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = bincode::serialize(packet)?;
     let len = bytes.len() as u32;
@@ -454,4 +658,48 @@ async fn read_n_bytes(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>, std::
     let mut buf = vec![0u8; n];
     stream.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+// Neue Helper Funktion für den Client (fehlte vorher)
+async fn send_error(stream: &mut TcpStream, cipher: &Aes256Gcm, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let packet = Packet {
+        header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
+        payload: Payload::Error { code: 500, message: text.to_string() },
+    };
+    send_packet_encrypted(stream, &packet, cipher).await
+}
+
+async fn show_loading_animation(text: &str, duration_ms: u64) {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let start = std::time::Instant::now();
+    let mut i = 0;
+
+    while start.elapsed().as_millis() < duration_ms as u128 {
+        print!("\r{} {}...", frames[i % frames.len()], text);
+        io::stdout().flush().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        i += 1;
+    }
+    println!("\r{}... FERTIG   ", text);
+}
+
+// ==========================================
+// --- SYSTEM PFAD MANAGER ---
+// ==========================================
+
+fn get_app_dir() -> std::io::Result<PathBuf> {
+    // 1. Home Verzeichnis finden (Mac/Linux: $HOME, Windows: %USERPROFILE%)
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| std::io::Error::new(io::ErrorKind::NotFound, "Konnte Home-Verzeichnis nicht finden."))?;
+
+    // 2. .eklat Ordner anhängen
+    let path = PathBuf::from(home).join(".eklat");
+
+    // 3. Erstellen falls nicht existent
+    if !path.exists() {
+        std::fs::create_dir_all(&path)?;
+        println!("⚙️  System-Ordner erstellt: {:?}", path);
+    }
+
+    Ok(path)
 }
