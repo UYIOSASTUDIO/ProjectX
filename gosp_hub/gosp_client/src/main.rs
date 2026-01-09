@@ -23,6 +23,10 @@ use crossterm::{
     terminal::SetTitle,
 };
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread;
+use std::time::Duration;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- 0. SETUP ---
@@ -224,7 +228,7 @@ async fn handle_single_command(
     p2p_folder: &Option<std::path::PathBuf>
 ) -> Result<bool, Box<dyn std::error::Error>> {
 
-    // 1. LOKALE COMMAND BRIDGE
+    // 1. LOKALE COMMAND BRIDGE (!cmd)
     if input_line.starts_with('!') {
         let local_cmd_str = &input_line[1..];
         let parts: Vec<&str> = local_cmd_str.split_whitespace().collect();
@@ -245,13 +249,14 @@ async fn handle_single_command(
         return Ok(true);
     }
 
-    // 2. NETZWERK BEFEHLE
+    // 2. INPUT PARSING
     let parts: Vec<&str> = input_line.split_whitespace().collect();
     if parts.is_empty() { return Ok(true); }
 
     let cmd = parts[0].to_string();
     let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
 
+    // 3. SPEZIALFALL: UPLOAD (Recursive Logic)
     if cmd == "upload" {
         if let Some(path_str) = args.get(0) {
             let path = Path::new(path_str);
@@ -259,6 +264,7 @@ async fn handle_single_command(
                 println!("Fehler: Pfad nicht gefunden: {:?}", path);
                 return Ok(false);
             }
+            // Upload hat eigene Loop-Logik, daher rufen wir es direkt auf
             let success = upload_recursive(stream, cipher, path, path.parent()).await?;
             return Ok(success);
         } else {
@@ -267,7 +273,7 @@ async fn handle_single_command(
         }
     }
 
-    // Command senden
+    // 4. COMMAND SENDEN
     let packet = Packet {
         header: Header { version: 1, request_id: 2, timestamp: 0, signature: vec![] },
         payload: Payload::CommandRequest { cmd: cmd.clone(), args: args.clone() },
@@ -278,8 +284,44 @@ async fn handle_single_command(
     let mut download_file: Option<std::fs::File> = None;
     let mut download_path: String = String::new();
 
+    // 5. ANTWORT LOOP (MIT SPINNER)
     loop {
-        let response = match read_packet_encrypted(stream, cipher).await {
+        // --- SPINNER START ---
+        // Wir zeigen den Spinner nur, wenn wir keine Datei downloaden und es ein Befehl ist, der dauern kann
+        let show_spinner = (cmd == "search" || cmd == "grep") && download_file.is_none();
+        let loading = Arc::new(AtomicBool::new(true));
+        let loading_clone = loading.clone();
+
+        if show_spinner {
+            thread::spawn(move || {
+                let frames = vec!["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]; // Braille Dots
+                let mut i = 0;
+                while loading_clone.load(Ordering::SeqCst) {
+                    print!("\rRunning Task... {} ", frames[i % frames.len()]);
+                    io::stdout().flush().unwrap();
+                    thread::sleep(Duration::from_millis(80));
+                    i += 1;
+                }
+                // Zeile löschen wenn fertig
+                print!("\r\x1b[K");
+                io::stdout().flush().unwrap();
+            });
+        }
+        // --- SPINNER END ---
+
+        // Auf Server warten (Blockiert hier)
+        let response_result = read_packet_encrypted(stream, cipher).await;
+
+        // --- SPINNER STOP ---
+        loading.store(false, Ordering::SeqCst);
+        if show_spinner {
+            // Kurze Synchronisations-Pause, damit der Thread sicher die Zeile löscht
+            thread::sleep(Duration::from_millis(50));
+            // Sicherstellen, dass Cursor am Zeilenanfang ist
+            print!("\r");
+        }
+
+        let response = match response_result {
             Ok(p) => p,
             Err(e) => {
                 println!("Verbindungsfehler: {}", e);
@@ -288,20 +330,16 @@ async fn handle_single_command(
         };
 
         match response.payload {
-            // P2P FILE REQUEST (Wir werden gefragt)
+            // P2P FILE REQUEST (Jemand will was von uns)
             Payload::P2PFileRequest { filename, request_token } => {
                 println!("P2P Anfrage erhalten für: {}", filename);
-
                 if let Some(ref base_path) = p2p_folder {
                     match read_safe_file(base_path, &filename) {
                         Ok(data) => {
                             println!("   >> Sende Datei ({} Bytes)...", data.len());
                             let resp = Packet {
                                 header: Header { version: 1, request_id: 0, timestamp: 0, signature: vec![] },
-                                payload: Payload::P2PFileResponse {
-                                    request_token,
-                                    data
-                                }
+                                payload: Payload::P2PFileResponse { request_token, data }
                             };
                             send_packet_encrypted(stream, &resp, cipher).await?;
                         },
@@ -316,15 +354,21 @@ async fn handle_single_command(
                 }
             },
 
+            // TEXT ANTWORT (Stream)
             Payload::StreamChunk { data, is_last, .. } => {
                 let text = String::from_utf8_lossy(&data);
 
-                if (cmd == "register" || cmd == "rename") && args.len() > 0 {
+                // Check auf Username-Änderung (Register/Login)
+                if (cmd == "register" || cmd == "rename") && !args.is_empty() {
                     let response_lower = text.to_lowercase();
                     if !response_lower.starts_with("fehler") && !response_lower.starts_with("err") {
-                        if response_lower.starts_with("willkommen") || response_lower.starts_with("erfolg") {
+                        // Wenn der Server "Willkommen" oder "Erfolg" sagt, übernehmen wir den Namen
+                        if response_lower.contains("willkommen") || response_lower.contains("erfolg") {
                             *current_username = args[0].clone();
-                            *current_path = format!("/users/{}", current_username);
+                            // Reset Pfad auf User Home, wenn wir uns gerade registriert haben
+                            if cmd == "register" {
+                                *current_path = format!("/users/{}", current_username);
+                            }
                         }
                     }
                 }
@@ -335,11 +379,15 @@ async fn handle_single_command(
                 } else {
                     println!("Status: {}", text.trim());
                 }
+
                 if is_last {
+                    // Zeilenumbruch am Ende, falls der Text keinen hat
                     if !text.ends_with('\n') && download_file.is_none() { println!(); }
                     break;
                 }
             },
+
+            // DATEI DOWNLOAD HEADER
             Payload::FileHeader { filename, total_size, description, tags } => {
                 println!("Empfange Datei: {} ({} Bytes)", filename, total_size);
                 println!("Info: {} | Tags: {}", description, tags);
@@ -353,6 +401,8 @@ async fn handle_single_command(
                     Err(e) => println!("Fehler Dateierstellung: {}", e),
                 }
             },
+
+            // DATEI INHALT
             Payload::FileChunk { data, .. } => {
                 if let Some(ref mut file) = download_file {
                     if let Err(e) = file.write_all(&data) {
@@ -360,6 +410,8 @@ async fn handle_single_command(
                     }
                 }
             },
+
+            // FEHLER VOM SERVER
             Payload::Error { message, .. } => {
                 println!("Remote Fehler: {}", message);
                 remote_success = false;
@@ -374,21 +426,14 @@ async fn handle_single_command(
         println!("Download abgeschlossen: {}", download_path);
     }
 
+    // 6. INTELLIGENTES PFAD UPDATE (Smart CD)
     if remote_success && cmd == "cd" {
-        if let Some(target) = args.get(0) {
-            if target == ".." {
-                let end = current_path.rfind('/').unwrap_or(0);
-                *current_path = if end == 0 { "/".to_string() } else { current_path[..end].to_string() };
-            } else {
-                if *current_path == "/" {
-                    *current_path = format!("/{}", target);
-                } else {
-                    *current_path = format!("{}/{}", current_path, target);
-                }
-            }
-        } else {
-            *current_path = "/".to_string();
-        }
+        // Welches Ziel hat der User eingegeben? (Default: Root)
+        let target = args.get(0).map(|s| s.as_str()).unwrap_or("/");
+
+        // Wir nutzen die neue Funktion, um den Pfad sauber zu berechnen
+        // Das entfernt automatisch "..", "//" und unnötigen Ballast.
+        *current_path = normalize_path(current_path, target);
     }
 
     Ok(remote_success)
@@ -702,4 +747,31 @@ fn get_app_dir() -> std::io::Result<PathBuf> {
     }
 
     Ok(path)
+}
+
+// Pfad logisch auflösen (Client-Side)
+fn normalize_path(current: &str, target: &str) -> String {
+    // 1. Wenn Ziel absolut ist, resetten wir den Stack
+    let mut stack: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        current.split('/').filter(|s| !s.is_empty()).collect()
+    };
+
+    // 2. Navigation verarbeiten
+    for part in target.split('/') {
+        if part.is_empty() || part == "." { continue; }
+        if part == ".." {
+            stack.pop(); // Zurück
+        } else {
+            stack.push(part); // Rein
+        }
+    }
+
+    // 3. String bauen
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
 }

@@ -16,6 +16,90 @@ pub struct FileSystemDB {
     storage_path: String,
 }
 
+// --- SEARCH ENGINE STRUCTS ---
+
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub keywords: Vec<String>,      // Textsuche im Namen/Beschreibung
+    pub tags: Vec<String>,          // #tags (müssen vorhanden sein)
+    pub negated_tags: Vec<String>,  // -#tags (dürfen NICHT vorhanden sein)
+    pub owner: Option<String>,      // user:name
+    pub filetype: Option<String>,   // filetype:pdf
+    pub min_match: u8,              // --mm 50 (Prozent)
+    pub force_partial: bool,        // -f (Keine 100% Treffer anzeigen)
+    pub deep_search: bool,          // --deep (Inhaltssuche)
+    pub export: bool,               // --export (Ergebnis speichern)
+    // Später: Date Range, Size Range...
+}
+
+impl SearchQuery {
+    pub fn new() -> Self {
+        Self {
+            keywords: Vec::new(),
+            tags: Vec::new(),
+            negated_tags: Vec::new(),
+            owner: None,
+            filetype: None,
+            min_match: 100, // Standard: 100% Match bei Tags
+            force_partial: false,
+            deep_search: false,
+            export: false,
+        }
+    }
+
+    // Der Parser: Verwandelt "search --deep #finance user:admin" in ein Struct
+    pub fn parse(args: Vec<String>) -> Self {
+        let mut query = SearchQuery::new();
+
+        for arg in args {
+            // 1. Flags (Müssen am Anfang stehen oder zwischendrin)
+            if arg == "--deep" { query.deep_search = true; continue; }
+            if arg == "--export" { query.export = true; continue; }
+            if arg == "-f" { query.force_partial = true; continue; }
+
+            // 2. Min Match Parameter (Parsing wäre hier komplexer im Loop,
+            // wir nehmen vereinfacht an, user schreibt --mm:50 oder wir fixen das gleich)
+            if arg.starts_with("--mm:") || arg.starts_with("--min-match:") {
+                let val_str = arg.split(':').nth(1).unwrap_or("100");
+                query.min_match = val_str.parse().unwrap_or(100);
+                continue;
+            }
+
+            // 3. Negations (-#tag)
+            if arg.starts_with("-#") {
+                query.negated_tags.push(arg[2..].to_string()); // Ohne -# speichern
+                continue;
+            }
+
+            // 4. Tags (#tag)
+            if arg.starts_with('#') {
+                query.tags.push(arg.to_string());
+                continue;
+            }
+
+            // 5. Dorks (user:..., filetype:...)
+            if arg.starts_with("user:") {
+                query.owner = Some(arg[5..].to_string());
+                continue;
+            }
+            if arg.starts_with("filetype:") {
+                query.filetype = Some(arg[9..].to_string());
+                continue;
+            }
+
+            // 6. Keywords (Alles andere)
+            // Ignoriere alleinstehende --mm Flags wenn wir sie nicht als Key:Value parsen
+            if !arg.starts_with("--") {
+                query.keywords.push(arg);
+            }
+        }
+
+        // Auto-Logic: Wenn Min-Match gesetzt ist, aber < 100, macht es keinen Sinn
+        // ohne Tags. Aber das handhaben wir in der Engine.
+        query
+    }
+}
+
 #[derive(Debug)]
 pub struct FileNode {
     pub id: i64,
@@ -83,6 +167,20 @@ impl FileSystemDB {
                 details TEXT,
                 timestamp INTEGER DEFAULT (strftime('%s', 'now'))
             )", []
+        )?;
+
+        // PERFORMANCE INDIZES (WICHTIG FÜR ARCHIV STRUKTUR)
+        // Beschleunigt /archive/tags/...
+        pool_data.get()?.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_tags ON nodes(tags)", []
+        )?;
+        // Beschleunigt /archive/date/...
+        pool_data.get()?.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_created_at ON nodes(created_at)", []
+        )?;
+        // Beschleunigt /archive/filetype/...
+        pool_data.get()?.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name)", []
         )?;
 
         let id_root = 1;
@@ -434,5 +532,354 @@ EOF
             },
             Err(e) => Ok(format!("Fehler beim Verschieben: {}", e)) // Meistens Name-Kollision im Archiv
         }
+    }
+
+    // ==========================================
+    // --- VIRTUAL FILESYSTEM ENGINE (VFS) ---
+    // ==========================================
+
+    // Für /archive/tags/[TAG]
+    pub fn get_nodes_by_tag(&self, tag: &str) -> Result<Vec<FileNode>> {
+        let conn = self.pool_data.get().unwrap();
+        // Wir suchen nach dem Tag. % sorgt für Wildcards (z.B. "#finance" findet auch "#finance #leak")
+        // Wir filtern nur Files, keine Ordner.
+        let pattern = format!("%{}%", tag);
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, type, owner, is_public, size, description, tags
+             FROM nodes
+             WHERE type='FILE' AND tags LIKE ? ORDER BY name ASC"
+        )?;
+
+        let rows = stmt.query_map(params![pattern], |row| {
+            Ok(FileNode {
+                id: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)?, node_type: row.get(3)?,
+                owner: row.get(4)?, is_public: row.get(5)?, size: row.get(6).unwrap_or(0),
+                description: row.get(7).unwrap_or_default(), tags: row.get(8).unwrap_or_default()
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows { result.push(row?); }
+        Ok(result)
+    }
+
+    // Für /archive/filetype/[EXT]
+    pub fn get_nodes_by_extension(&self, ext: &str) -> Result<Vec<FileNode>> {
+        let conn = self.pool_data.get().unwrap();
+        // Wir suchen Dateien, die auf .ext enden
+        let pattern = format!("%.{}", ext);
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, type, owner, is_public, size, description, tags
+             FROM nodes
+             WHERE type='FILE' AND name LIKE ? ORDER BY name ASC"
+        )?;
+
+        let rows = stmt.query_map(params![pattern], |row| {
+            Ok(FileNode {
+                id: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)?, node_type: row.get(3)?,
+                owner: row.get(4)?, is_public: row.get(5)?, size: row.get(6).unwrap_or(0),
+                description: row.get(7).unwrap_or_default(), tags: row.get(8).unwrap_or_default()
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows { result.push(row?); }
+        Ok(result)
+    }
+
+    // BESSERE VERSION OHNE RUST DATE MATH (Nutzt SQLite Engine)
+    // BESSERE VERSION OHNE RUST DATE MATH (Nutzt SQLite Engine)
+    pub fn get_nodes_by_date_sql(&self, year: &str, month: Option<&str>, day: Option<&str>) -> Result<Vec<FileNode>> {
+        let conn = self.pool_data.get().unwrap();
+
+        // Wir bauen das Pattern: '2024-%' oder '2024-01-%'
+        let mut pattern = format!("{}-", year);
+        if let Some(m) = month {
+            pattern.push_str(m);
+            pattern.push('-');
+            if let Some(d) = day {
+                pattern.push_str(d);
+            } else {
+                pattern.push('%');
+            }
+        } else {
+            pattern.push('%');
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, type, owner, is_public, size, description, tags
+             FROM nodes
+             WHERE type='FILE' AND date(created_at, 'unixepoch') LIKE ? ORDER BY created_at DESC"
+        )?;
+
+        let rows = stmt.query_map(params![pattern], |row| {
+            Ok(FileNode {
+                id: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)?, node_type: row.get(3)?,
+                owner: row.get(4)?, is_public: row.get(5)?, size: row.get(6).unwrap_or(0),
+                description: row.get(7).unwrap_or_default(), tags: row.get(8).unwrap_or_default()
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows { result.push(row?); }
+        Ok(result)
+    }
+
+    // --- VFS HELPER: LISTING CATEGORIES ---
+
+    // Gibt alle Jahre zurück, in denen Dateien liegen (für /archive/date)
+    pub fn get_available_years(&self) -> Result<Vec<String>> {
+        let conn = self.pool_data.get().unwrap();
+        // SQLite Extraktion des Jahres aus dem Timestamp
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT strftime('%Y', datetime(created_at, 'unixepoch')) as year
+             FROM nodes WHERE type='FILE' ORDER BY year DESC"
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut res = Vec::new(); for r in rows { res.push(r?); } Ok(res)
+    }
+
+    // Gibt alle Extensions zurück (für /archive/filetype)
+    // Achtung: SQLite hat kein string split, wir machen das simpel über suffix parsing in Rust oder SQL like
+    // Wir holen einfach alle Namen und parsen in Rust (bei <100k files ok, sonst Cache nötig)
+    pub fn get_available_extensions(&self) -> Result<Vec<String>> {
+        let conn = self.pool_data.get().unwrap();
+        let mut stmt = conn.prepare("SELECT name FROM nodes WHERE type='FILE'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut exts = std::collections::HashSet::new();
+        for r in rows {
+            if let Ok(name) = r {
+                if let Some(idx) = name.rfind('.') {
+                    if idx + 1 < name.len() {
+                        exts.insert(name[idx+1..].to_lowercase());
+                    }
+                }
+            }
+        }
+        let mut res: Vec<String> = exts.into_iter().collect();
+        res.sort();
+        Ok(res)
+    }
+
+    // Gibt Unique Tags zurück (für /archive/tags)
+    // Sehr simpler Parser für "#tag1 #tag2" Strings
+    pub fn get_available_tags(&self) -> Result<Vec<String>> {
+        let conn = self.pool_data.get().unwrap();
+        let mut stmt = conn.prepare("SELECT tags FROM nodes WHERE type='FILE' AND tags != ''")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut unique_tags = std::collections::HashSet::new();
+        for r in rows {
+            if let Ok(tag_line) = r {
+                // Split by space
+                for t in tag_line.split_whitespace() {
+                    if t.starts_with('#') {
+                        unique_tags.insert(t.to_string());
+                    }
+                }
+            }
+        }
+        let mut res: Vec<String> = unique_tags.into_iter().collect();
+        res.sort();
+        Ok(res)
+    }
+
+    // --- MULTI-TAG ENGINE ---
+
+    // Findet Dateien, die ALLE angegebenen Tags besitzen (AND Verknüpfung)
+    pub fn get_nodes_by_multi_tags(&self, tags: Vec<&str>) -> Result<Vec<FileNode>> {
+        if tags.is_empty() { return Ok(Vec::new()); }
+
+        let conn = self.pool_data.get().unwrap();
+
+        // Wir bauen den Query dynamisch:
+        // SELECT ... WHERE tags LIKE '%#tag1%' AND tags LIKE '%#tag2%' ...
+        let mut query = String::from("SELECT id, parent_id, name, type, owner, is_public, size, description, tags FROM nodes WHERE type='FILE'");
+
+        // Für jeden Tag hängen wir ein AND an
+        for _ in 0..tags.len() {
+            query.push_str(" AND tags LIKE ?");
+        }
+        query.push_str(" ORDER BY name ASC");
+
+        let mut stmt = conn.prepare(&query)?;
+
+        // Wir bauen die Parameter-Liste
+        // (Jeder Tag muss mit % umschlossen werden für LIKE)
+        let patterns: Vec<String> = tags.iter().map(|t| format!("%{}%", t)).collect();
+
+        // Rusqlite Workaround für dynamische Parameter-Anzahl
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        for p in &patterns { params.push(p); }
+
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok(FileNode {
+                id: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)?, node_type: row.get(3)?,
+                owner: row.get(4)?, is_public: row.get(5)?, size: row.get(6).unwrap_or(0),
+                description: row.get(7).unwrap_or_default(), tags: row.get(8).unwrap_or_default()
+            })
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows { result.push(row?); }
+        Ok(result)
+    }
+
+    // --- COUNTRY ENGINE ---
+
+    // Listet alle Länder auf, die im System bekannt sind.
+    // Da wir noch keine feste 'country' Spalte haben, scannen wir die Tags nach bekannten Ländern.
+    // Das ist ein Workaround, bis wir echte Metadaten-Felder haben.
+    pub fn get_available_countries(&self) -> Result<Vec<String>> {
+        // Liste der Länder, die wir als "Ordner" anzeigen wollen
+        let known_countries = vec![
+            "germany", "usa", "russia", "china", "france", "uk", "brazil", "india", "japan", "switzerland"
+        ];
+
+        let conn = self.pool_data.get().unwrap();
+        // Wir prüfen, welche dieser Länder-Tags tatsächlich in Verwendung sind
+        let mut active_countries = Vec::new();
+
+        for country in known_countries {
+            // Checken ob mindestens 1 Datei diesen Tag hat
+            let pattern = format!("%#{}%", country);
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE type='FILE' AND tags LIKE ?",
+                params![pattern],
+                |r| r.get(0)
+            ).unwrap_or(0);
+
+            if count > 0 {
+                active_countries.push(country.to_string());
+            }
+        }
+        // Großschreibung für schöne Ordnernamen
+        let formatted: Vec<String> = active_countries.iter().map(|s| s.to_uppercase()).collect();
+        Ok(formatted)
+    }
+
+    // Listet Dateien eines Landes
+    pub fn get_nodes_by_country(&self, country_name: &str) -> Result<Vec<FileNode>> {
+        // Wir suchen einfach nach dem Tag #countryname (lowercase)
+        let tag = format!("#{}", country_name.to_lowercase());
+        self.get_nodes_by_tag(&tag)
+    }
+
+    // --- ULTIMATE SEARCH ENGINE ---
+
+    // --- ULTIMATE SEARCH ENGINE ---
+
+    pub fn execute_complex_search(&self, query: SearchQuery) -> Result<Vec<FileNode>> {
+        let conn = self.pool_data.get().unwrap();
+
+        // 1. PHASE: METADATA FETCH
+        // Wir holen alles (File Type) und filtern in Rust.
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, type, owner, is_public, size, description, tags, physical_hash
+             FROM nodes WHERE type='FILE'"
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((FileNode {
+                id: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)?, node_type: row.get(3)?,
+                owner: row.get(4)?, is_public: row.get(5)?, size: row.get(6).unwrap_or(0),
+                description: row.get(7).unwrap_or_default(), tags: row.get(8).unwrap_or_default()
+            }, row.get::<_, Option<String>>(9)?))
+        })?;
+
+        let mut results = Vec::new();
+
+        // 2. PHASE: INTELLIGENT FILTERING
+        for row in rows {
+            let (node, phys_hash) = row?;
+            let mut keep = true;
+
+            // A. DORKS (user:, filetype:)
+            if let Some(ref owner) = query.owner {
+                if &node.owner != owner { keep = false; }
+            }
+            if let Some(ref ft) = query.filetype {
+                if !node.name.to_lowercase().ends_with(&format!(".{}", ft.to_lowercase())) { keep = false; }
+            }
+            if !keep { continue; }
+
+            // B. NEGATIONS (-#tag)
+            for neg_tag in &query.negated_tags {
+                if node.tags.contains(&format!("#{}", neg_tag)) {
+                    keep = false; break;
+                }
+            }
+            if !keep { continue; }
+
+            // C. TAG MATCHING LOGIC
+            if !query.tags.is_empty() {
+                let mut matches = 0;
+                for req_tag in &query.tags {
+                    if node.tags.contains(req_tag) { matches += 1; }
+                }
+
+                let total_req = query.tags.len();
+
+                // SPEZIAL-LOGIK: --mm:0 bedeutet EXCLUSION (Keiner der Tags darf da sein)
+                if query.min_match == 0 {
+                    if matches > 0 { keep = false; }
+                }
+                // STANDARD-LOGIK: Mindestens X Prozent Übereinstimmung
+                else {
+                    let percentage = (matches as f32 / total_req as f32) * 100.0;
+                    if percentage < (query.min_match as f32) {
+                        keep = false;
+                    }
+                    // -f Force Partial (Perfekte Treffer ausblenden)
+                    if query.force_partial && matches == total_req {
+                        keep = false;
+                    }
+                }
+            }
+            if !keep { continue; }
+
+            // D. KEYWORD SEARCH (Deep vs. Shallow)
+            if !query.keywords.is_empty() {
+                let mut keyword_hit = false;
+
+                if query.deep_search {
+                    // --- DEEP SEARCH (CONTENT) ---
+                    if let Some(hash) = &phys_hash {
+                        let path = self.get_sharded_path(hash);
+                        // Wir lesen die Datei "Lossy" (erlaubt Text-Suche auch in Binaries/PDF Fragmenten)
+                        if let Ok(content) = fs::read(path) {
+                            let content_str = String::from_utf8_lossy(&content).to_lowercase();
+                            // Check: Sind ALLE Keywords im Text? (AND Verknüpfung)
+                            let mut all_found = true;
+                            for kw in &query.keywords {
+                                if !content_str.contains(&kw.to_lowercase()) {
+                                    all_found = false; break;
+                                }
+                            }
+                            if all_found { keyword_hit = true; }
+                        }
+                    }
+                } else {
+                    // --- SHALLOW SEARCH (METADATA) ---
+                    let full_text = format!("{} {}", node.name, node.description).to_lowercase();
+                    let mut all_found = true;
+                    for kw in &query.keywords {
+                        if !full_text.contains(&kw.to_lowercase()) {
+                            all_found = false; break;
+                        }
+                    }
+                    if all_found { keyword_hit = true; }
+                }
+
+                if !keyword_hit { keep = false; }
+            }
+
+            if keep {
+                results.push(node);
+            }
+        }
+
+        Ok(results)
     }
 }
